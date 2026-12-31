@@ -78,4 +78,7 @@ The interactive Streamlit dashboard contains five pages:
 ### 1. Clone the Repository
 
 ```bash
-git clone YOUR_REPOSITORY_URL
+git clone ```
+https://github.com/Syeda1234769/Dashboards-Regression-and-Classification-.git
+
+```
