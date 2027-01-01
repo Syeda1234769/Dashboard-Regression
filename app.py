@@ -254,7 +254,10 @@ def page_prediction():
         model, preprocessor = load_saved_artifacts()
     except Exception as exc:
         st.error(f"Could not load model files: {exc}")
-        st.info("Keep random_forest_model.pkl and preprocessor.pkl in the same folder as app.py.")
+        st.info(
+            "Keep random_forest_model.pkl and preprocessor.pkl beside app.py. "
+            "The saved model needs scikit-learn 1.6.1; install requirements.txt and restart Streamlit."
+        )
         return
     with st.form("loan_form"):
         st.markdown("#### Applicant profile")
@@ -305,59 +308,143 @@ def page_prediction():
 
 
 def page_performance(data):
-    section_heading("Evaluation · comparison · interpretation", "Classification model performance", "Models are compared on the same stratified 20% test split (random state 42).")
+    section_heading(
+        "Evaluation / comparison / interpretation",
+        "Classification model performance",
+        "All models use the same stratified 20% test split (random state 42), so their scores can be compared fairly.",
+    )
     try:
         metrics, details, y_test = evaluate_models(data)
     except Exception as exc:
         st.error(f"Could not calculate model performance: {exc}")
         return
+
     best = metrics.sort_values("F1 score", ascending=False).iloc[0]
-    st.success(f"Best model by F1 score: **{best['Model']}** · F1 {best['F1 score']:.3f}")
-    st.markdown("F1 balances precision and recall, giving a useful single score when both kinds of classification errors matter.")
-    st.dataframe(metrics.style.format({col: "{:.3f}" for col in metrics.columns if col != "Model"}), use_container_width=True, hide_index=True)
+    best_name = best["Model"]
+    st.success(f"Best model by F1 score: **{best_name}**")
+    st.markdown(
+        f"**Why this model?** {best_name} has the highest F1 score (**{best['F1 score']:.3f}**) "
+        f"on the held-out test rows. Its precision is **{best['Precision']:.3f}**, "
+        f"recall is **{best['Recall']:.3f}**, and ROC AUC is **{best['ROC AUC']:.3f}**. "
+        "F1 balances precision and recall. This dashboard selects the best model by F1; "
+        "different costs for false approvals and missed approvals can lead to a different choice."
+    )
+
+    st.subheader("Model comparison")
+    st.markdown(
+        "Every model is scored on the same test applications. Larger values are generally better; "
+        "precision and recall measure different kinds of correct predictions."
+    )
+    st.dataframe(
+        metrics.style.format({column: "{:.3f}" for column in metrics.columns if column != "Model"}),
+        use_container_width=True,
+        hide_index=True,
+    )
 
     left, right = st.columns(2)
     with left:
         st.subheader("Metric comparison")
         long_metrics = metrics.melt(id_vars="Model", var_name="Metric", value_name="Score")
-        fig = px.bar(long_metrics, x="Model", y="Score", color="Metric", barmode="group",
-                     color_discrete_sequence=[GOLD, "#8c9bb5", "#b27e63", "#d7c9aa", "#64738c"])
+        fig = px.bar(
+            long_metrics,
+            x="Model",
+            y="Score",
+            color="Metric",
+            barmode="group",
+            color_discrete_sequence=[GOLD, "#8c9bb5", "#b27e63", "#d7c9aa", "#64738c"],
+        )
+        fig.update_yaxes(range=[0, 1.05], title="Score (higher is better)")
         fig.update_xaxes(tickangle=-20)
         st.plotly_chart(style_plot(fig, 430), use_container_width=True)
+        st.caption(
+            "Accuracy: share of all predictions that are correct. Precision: share of predicted approvals that truly were approved. "
+            "Recall: share of actual approvals the model found. F1: balance of precision and recall. ROC AUC: ranking quality across thresholds."
+        )
+
     with right:
-        st.subheader("ROC curves")
+        st.subheader("ROC curve comparison")
         fig = go.Figure()
         for name, item in details.items():
-            fpr, tpr, _ = roc_curve(y_test, item["probabilities"])
-            auc = metrics.loc[metrics.Model == name, "ROC AUC"].iloc[0]
-            fig.add_trace(go.Scatter(x=fpr, y=tpr, mode="lines", name=f"{name} · {auc:.2f}"))
-        fig.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode="lines", name="Random baseline",
-                                 line=dict(dash="dash", color="#778096")))
-        fig.update_layout(xaxis_title="False positive rate", yaxis_title="True positive rate")
+            false_positive_rate, true_positive_rate, _ = roc_curve(y_test, item["probabilities"])
+            auc = metrics.loc[metrics["Model"] == name, "ROC AUC"].iloc[0]
+            fig.add_trace(go.Scatter(
+                x=false_positive_rate,
+                y=true_positive_rate,
+                mode="lines",
+                name=f"{name} (AUC {auc:.3f})",
+            ))
+        fig.add_trace(go.Scatter(
+            x=[0, 1], y=[0, 1], mode="lines", name="Random baseline",
+            line=dict(dash="dash", color="#778096"),
+        ))
+        fig.update_layout(
+            xaxis_title="False positive rate (declined applications incorrectly approved)",
+            yaxis_title="True positive rate (actual approvals correctly found)",
+        )
         st.plotly_chart(style_plot(fig, 430), use_container_width=True)
+        st.caption(
+            "Curves closer to the upper-left corner are better. AUC summarizes the curve: 1.0 means perfect ranking; "
+            "0.5 is approximately random ranking."
+        )
 
-    selected = st.selectbox("Inspect confusion matrix and class report", metrics.Model.tolist(), index=metrics.Model.tolist().index(best["Model"]))
+    st.subheader("Classification report and confusion matrix")
+    selected = st.selectbox(
+        "Choose a model to inspect",
+        metrics["Model"].tolist(),
+        index=metrics["Model"].tolist().index(best_name),
+    )
     detail = details[selected]
-    cm_col, report_col = st.columns([1, 1.5])
+    cm_col, report_col = st.columns([1, 1.4])
+
     with cm_col:
-        st.markdown("**Confusion matrix** · rows are actual, columns are predicted")
-        fig = px.imshow(detail["confusion"], text_auto=True, x=["Predicted declined", "Predicted approved"],
-                        y=["Actual declined", "Actual approved"], color_continuous_scale=[[0, "#171d29"], [1, GOLD]])
+        st.markdown("#### Confusion matrix")
+        st.caption("Rows show the actual outcome; columns show the model prediction.")
+        matrix = detail["confusion"]
+        fig = px.imshow(
+            matrix,
+            text_auto=True,
+            x=["Predicted declined", "Predicted approved"],
+            y=["Actual declined", "Actual approved"],
+            color_continuous_scale=[[0, "#171d29"], [1, GOLD]],
+        )
         fig.update_layout(coloraxis_showscale=False)
-        st.plotly_chart(style_plot(fig, 360), use_container_width=True)
-    with report_col:
-        st.markdown("**Classification report**")
-        report_rows = {name: values for name, values in detail["report"].items() if isinstance(values, dict)}
-        report = pd.DataFrame(report_rows).T
-        st.dataframe(report.round(3), use_container_width=True)
-    with st.expander("What do these results mean?"):
+        st.plotly_chart(style_plot(fig, 350), use_container_width=True)
+        true_declined, false_approval = int(matrix[0, 0]), int(matrix[0, 1])
+        missed_approval, true_approval = int(matrix[1, 0]), int(matrix[1, 1])
         st.markdown(
-            "- **Accuracy:** share of all applications classified correctly. It can hide weak performance on a smaller class.\n"
-            "- **Precision (approved):** among applications the model predicts as approved, how many were actually approved.\n"
-            "- **Recall (approved):** among actually approved applications, how many the model found.\n"
-            "- **F1 score:** harmonic balance of precision and recall.\n"
-            "- **ROC AUC:** how well the model ranks approved cases above declined cases across thresholds; 0.5 is near random.\n\n"
-            "A false approval and a missed approval have different consequences. Use the confusion matrix and class metrics alongside the headline score."
+            f"- **True negative ({true_declined}):** correctly predicted declined.\n"
+            f"- **False positive ({false_approval}):** predicted approved, actually declined.\n"
+            f"- **False negative ({missed_approval}):** predicted declined, actually approved.\n"
+            f"- **True positive ({true_approval}):** correctly predicted approved."
+        )
+
+    with report_col:
+        st.markdown("#### Classification report")
+        st.caption("Metrics are shown per outcome. Support is the number of test examples in that class.")
+        report_rows = {
+            class_name: values
+            for class_name, values in detail["report"].items()
+            if isinstance(values, dict)
+        }
+        report = pd.DataFrame(report_rows).T.rename(columns={
+            "precision": "Precision",
+            "recall": "Recall",
+            "f1-score": "F1 score",
+            "support": "Support",
+        })
+        st.dataframe(report.round(3), use_container_width=True)
+        st.markdown(
+            "- **Precision:** among predictions of a class, the share that was correct.\n"
+            "- **Recall:** among actual examples of a class, the share the model identified.\n"
+            "- **F1 score:** a combined balance of precision and recall.\n"
+            "- **Support:** the number of test examples in that class."
+        )
+
+    with st.expander("How to interpret these results"):
+        st.markdown(
+            "The positive class is **approved**. A false positive is a declined application predicted as approved; "
+            "a false negative is an actual approval the model missed. Read the confusion matrix and per-class report "
+            "alongside overall scores. These are results on this dataset's held-out test split, not a guarantee of future performance."
         )
 
 
